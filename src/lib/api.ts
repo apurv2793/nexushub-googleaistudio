@@ -1,6 +1,7 @@
 import type {
   AISeat,
   ApiRequestLog,
+  BulkOperationResult,
   ContextAttachment,
   CreatorTemplate,
   ExamRun,
@@ -17,6 +18,8 @@ import type {
   Recipe,
   RecipeBlock,
   RunRecord,
+  TaskPriority,
+  ThroughputSummary,
   ToolbeltScout,
   WorkspaceSettings,
 } from '../shared/types.ts';
@@ -125,6 +128,16 @@ export const api = {
     request<{ run: RunRecord }>(`/api/v1/runs/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
   forceCeasefire: (id: string) =>
     request<{ run: RunRecord }>(`/api/v1/runs/${encodeURIComponent(id)}/ceasefire`, { method: 'POST' }),
+  bulkOperateRuns: (runIds: string[], action: 'pause' | 'resume' | 'cancel') =>
+    request<BulkOperationResult>('/api/v1/runs/bulk', {
+      method: 'POST',
+      body: JSON.stringify({ runIds, action }),
+    }),
+  undoBulkRuns: (undoToken: string) =>
+    request<{ restoredIds: string[]; action: 'pause' | 'resume' | 'cancel' }>(
+      '/api/v1/runs/bulk-undo',
+      { method: 'POST', body: JSON.stringify({ undoToken }) }
+    ),
   patchRun: (
     id: string,
     patch: Partial<{
@@ -132,6 +145,7 @@ export const api = {
       kept: boolean;
       archived: boolean;
       rating: number;
+      priority: TaskPriority;
       projectId: string | null;
       trash: boolean;
       restore: boolean;
@@ -317,6 +331,7 @@ export const api = {
       lanes: MachineLane[];
       queue: QueueItem[];
       orchestrationTasks: OrchestrationTask[];
+      throughput24h: ThroughputSummary;
       serverMetrics: { rssMb: number; heapUsedMb: number; uptimeSec: number; nodeVersion: string };
     }>('/api/v1/machines'),
   patchMachine: (id: string, patch: Partial<MachineLane>) =>

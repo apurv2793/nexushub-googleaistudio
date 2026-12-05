@@ -4,11 +4,14 @@ import { store } from './db.ts';
 import { generateSeatStream, generateText } from './gemini.ts';
 import type {
   AISeat,
+  HumanGate,
   QueueItem,
   Recipe,
   RecipeBlock,
   RunRecord,
+  RunStatus,
   StepExecution,
+  TaskPriority,
   TreatyPoint,
   TreatyState,
   TurnRecord,
@@ -20,6 +23,29 @@ const globalSseClients = new Set<Response>();
 const activeControllers = new Map<string, AbortController>();
 const liveQueue = new Map<string, QueueItem>();
 const runningLoops = new Set<string>();
+
+interface BulkUndoSnapshot {
+  runId: string;
+  previousStatus: RunStatus;
+  previousHumanGate: HumanGate | null;
+}
+
+interface BulkUndoEntry {
+  action: 'pause' | 'resume' | 'cancel';
+  expiresAt: number;
+  snapshots: BulkUndoSnapshot[];
+}
+
+const bulkUndoStore = new Map<string, BulkUndoEntry>();
+
+function pruneExpiredUndoTokens(): void {
+  const now = Date.now();
+  for (const [token, entry] of bulkUndoStore.entries()) {
+    if (entry.expiresAt <= now) {
+      bulkUndoStore.delete(token);
+    }
+  }
+}
 
 export function subscribeRunEvents(runId: string, res: Response): () => void {
   let set = sseClients.get(runId);
@@ -62,15 +88,35 @@ function broadcastRun(runId: string, event: string, payload: unknown): void {
   }
 }
 
+export function normalizeTaskPriority(value?: unknown): TaskPriority {
+  if (value === 'High' || value === 'Medium' || value === 'Low') return value;
+  return 'Medium';
+}
+
+export function priorityLevelToScore(level?: TaskPriority): number {
+  if (level === 'High') return 30;
+  if (level === 'Low') return 10;
+  return 20;
+}
+
 export function getLiveQueue(): QueueItem[] {
-  return Array.from(liveQueue.values()).sort((a, b) => b.priority - a.priority || a.enqueuedAt.localeCompare(b.enqueuedAt));
+  return Array.from(liveQueue.values()).sort(
+    (a, b) => b.priority - a.priority || a.enqueuedAt.localeCompare(b.enqueuedAt)
+  );
 }
 
 export function prioritizeQueueItem(queueId: string): QueueItem | null {
   const item = liveQueue.get(queueId);
   if (!item) return null;
   item.priority += 10;
+  item.priorityLevel = 'High';
   liveQueue.set(queueId, item);
+  const run = store.getRun(item.runId);
+  if (run && run.priority !== 'High') {
+    run.priority = 'High';
+    run.updatedAt = new Date().toISOString();
+    store.saveRun(run);
+  }
   broadcastRun(item.runId, 'queue_update', { queue: getLiveQueue() });
   return item;
 }
@@ -572,6 +618,7 @@ async function runSeatsForBlock(params: {
     run.turns.push(turn);
     saveAndEmit(run);
 
+    const runPriority = normalizeTaskPriority(run.priority);
     const queueItem: QueueItem = {
       id: `q-${turnId}`,
       runId: run.id,
@@ -579,7 +626,8 @@ async function runSeatsForBlock(params: {
       laneId: seat.laneId,
       seatName: seat.name,
       stepTitle: block.title,
-      priority: 1,
+      priority: priorityLevelToScore(runPriority),
+      priorityLevel: runPriority,
       status: 'running',
       enqueuedAt: new Date().toISOString(),
     };
@@ -1125,19 +1173,40 @@ export function stopRun(runId: string): RunRecord | null {
   const run = store.getRun(runId);
   if (!run) return null;
   activeControllers.get(runId)?.abort();
+  let queueChanged = false;
+  for (const [qId, item] of liveQueue.entries()) {
+    if (item.runId === runId) {
+      liveQueue.delete(qId);
+      queueChanged = true;
+    }
+  }
   run.status = 'stopped';
   run.humanGate = null;
   saveAndEmit(run);
+  if (queueChanged) {
+    broadcastRun(run.id, 'queue_update', { queue: getLiveQueue() });
+  }
   return run;
 }
 
 export function pauseRun(runId: string): RunRecord | null {
   const run = store.getRun(runId);
   if (!run) return null;
-  if (run.status === 'running') {
+  if (run.status === 'running' || run.status === 'queued' || run.status === 'needs_you') {
     activeControllers.get(runId)?.abort();
+    let queueChanged = false;
+    for (const [qId, item] of liveQueue.entries()) {
+      if (item.runId === runId) {
+        item.status = 'paused';
+        liveQueue.set(qId, item);
+        queueChanged = true;
+      }
+    }
     run.status = 'paused';
     saveAndEmit(run);
+    if (queueChanged) {
+      broadcastRun(run.id, 'queue_update', { queue: getLiveQueue() });
+    }
   }
   return run;
 }
@@ -1145,12 +1214,148 @@ export function pauseRun(runId: string): RunRecord | null {
 export function resumeRun(runId: string): RunRecord | null {
   const run = store.getRun(runId);
   if (!run) return null;
-  if (run.status === 'paused' || run.status === 'stopped' || run.status === 'failed') {
-    run.status = 'running';
-    saveAndEmit(run);
-    void executeRunLoop(run.id);
+  if (
+    run.status === 'paused' ||
+    run.status === 'queued' ||
+    run.status === 'stopped' ||
+    run.status === 'failed'
+  ) {
+    if (run.humanGate) {
+      run.status = 'needs_you';
+      saveAndEmit(run);
+    } else {
+      run.status = 'running';
+      saveAndEmit(run);
+      void executeRunLoop(run.id);
+    }
   }
   return run;
+}
+
+export function setRunPriority(runId: string, priority: TaskPriority): RunRecord | null {
+  const run = store.getRun(runId);
+  if (!run) return null;
+  const normalized = normalizeTaskPriority(priority);
+  run.priority = normalized;
+  let queueChanged = false;
+  const score = priorityLevelToScore(normalized);
+  for (const [qId, item] of liveQueue.entries()) {
+    if (item.runId === runId) {
+      item.priority = score;
+      item.priorityLevel = normalized;
+      liveQueue.set(qId, item);
+      queueChanged = true;
+    }
+  }
+  saveAndEmit(run);
+  if (queueChanged) {
+    broadcastRun(run.id, 'queue_update', { queue: getLiveQueue() });
+  }
+  return run;
+}
+
+export function bulkOperateRuns(
+  runIds: string[],
+  action: 'pause' | 'resume' | 'cancel'
+): { updatedIds: string[]; skippedIds: string[]; undoToken: string | null } {
+  pruneExpiredUndoTokens();
+  const updatedIds: string[] = [];
+  const skippedIds: string[] = [];
+  const snapshots: BulkUndoSnapshot[] = [];
+  const uniqueIds = Array.from(new Set(runIds)).slice(0, 100);
+
+  for (const id of uniqueIds) {
+    const run = store.getRun(id);
+    if (!run || run.deletedAt) {
+      skippedIds.push(id);
+      continue;
+    }
+    const snap: BulkUndoSnapshot = {
+      runId: id,
+      previousStatus: run.status,
+      previousHumanGate: run.humanGate ? { ...run.humanGate } : null,
+    };
+    if (action === 'pause') {
+      if (run.status === 'running' || run.status === 'queued' || run.status === 'needs_you') {
+        snapshots.push(snap);
+        pauseRun(id);
+        updatedIds.push(id);
+      } else {
+        skippedIds.push(id);
+      }
+    } else if (action === 'resume') {
+      if (
+        run.status === 'paused' ||
+        run.status === 'queued' ||
+        run.status === 'stopped' ||
+        run.status === 'failed'
+      ) {
+        snapshots.push(snap);
+        resumeRun(id);
+        updatedIds.push(id);
+      } else {
+        skippedIds.push(id);
+      }
+    } else if (action === 'cancel') {
+      if (run.status !== 'completed' && run.status !== 'stopped') {
+        snapshots.push(snap);
+        stopRun(id);
+        updatedIds.push(id);
+      } else {
+        skippedIds.push(id);
+      }
+    }
+  }
+
+  let undoToken: string | null = null;
+  if (snapshots.length > 0) {
+    undoToken = `undo-${crypto.randomUUID()}`;
+    bulkUndoStore.set(undoToken, {
+      action,
+      // 15s server grace window to safely cover the 5s client undo countdown + network transit
+      expiresAt: Date.now() + 15_000,
+      snapshots,
+    });
+  }
+
+  return { updatedIds, skippedIds, undoToken };
+}
+
+export function undoBulkOperation(
+  undoToken: string
+):
+  | { ok: true; restoredIds: string[]; action: 'pause' | 'resume' | 'cancel' }
+  | { ok: false; error: string } {
+  pruneExpiredUndoTokens();
+  const entry = bulkUndoStore.get(undoToken);
+  if (!entry) {
+    return { ok: false, error: 'Undo window expired or already applied.' };
+  }
+  bulkUndoStore.delete(undoToken);
+
+  const restoredIds: string[] = [];
+  for (const snap of entry.snapshots) {
+    const run = store.getRun(snap.runId);
+    if (!run || run.deletedAt) continue;
+
+    if (snap.previousStatus !== 'running') {
+      activeControllers.get(run.id)?.abort();
+    }
+    run.status = snap.previousStatus;
+    run.humanGate = snap.previousHumanGate;
+    saveAndEmit(run);
+    restoredIds.push(run.id);
+
+    if (snap.previousStatus === 'running') {
+      void executeRunLoop(run.id);
+    }
+  }
+
+  if (restoredIds.length > 0) {
+    broadcastRun(restoredIds[0], 'queue_update', { queue: getLiveQueue() });
+  }
+
+  return { ok: true, restoredIds, action: entry.action };
 }
 
 export function forceCeasefire(runId: string): RunRecord | null {

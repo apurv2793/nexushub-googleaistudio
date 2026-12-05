@@ -5,18 +5,23 @@ import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { store } from './server/db.ts';
 import {
+  bulkOperateRuns,
   createAndStartRun,
   forceCeasefire,
   getLiveQueue,
+  normalizeTaskPriority,
   pauseRun,
   previewFirstStepPrompts,
   prioritizeQueueItem,
+  priorityLevelToScore,
   resumeRun,
   runDirectGatewayPrompt,
+  setRunPriority,
   stopRun,
   submitHumanGate,
   subscribeGlobalEvents,
   subscribeRunEvents,
+  undoBulkOperation,
 } from './server/engine.ts';
 import {
   askWorkbenchHelper,
@@ -40,6 +45,9 @@ import type {
   ProjectRecord,
   PublishedApi,
   Recipe,
+  TaskPriority,
+  ThroughputBucket,
+  ThroughputSummary,
   ToolbeltScout,
   WorkspaceSettings,
 } from './src/shared/types.ts';
@@ -268,6 +276,38 @@ app.post('/api/v1/runs', (req, res) => {
   }
 });
 
+app.post('/api/v1/runs/bulk', (req, res) => {
+  const body = req.body ?? {};
+  const action = body.action;
+  const runIds = Array.isArray(body.runIds)
+    ? body.runIds.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
+    : [];
+  if (action !== 'pause' && action !== 'resume' && action !== 'cancel') {
+    res.status(400).json({ error: 'Invalid bulk action. Expected pause, resume, or cancel.' });
+    return;
+  }
+  if (runIds.length === 0) {
+    res.status(400).json({ error: 'At least one task ID must be selected.' });
+    return;
+  }
+  const result = bulkOperateRuns(runIds, action);
+  res.json({ action, ...result });
+});
+
+app.post('/api/v1/runs/bulk-undo', (req, res) => {
+  const undoToken = typeof req.body?.undoToken === 'string' ? req.body.undoToken.trim() : '';
+  if (!undoToken) {
+    res.status(400).json({ error: 'Undo token is required.' });
+    return;
+  }
+  const result = undoBulkOperation(undoToken);
+  if (!result.ok) {
+    res.status(410).json({ error: result.error });
+    return;
+  }
+  res.json({ restoredIds: result.restoredIds, action: result.action });
+});
+
 app.post('/api/v1/runs/:id/gate', (req, res) => {
   const updated = submitHumanGate(req.params.id, req.body ?? {});
   if (!updated) {
@@ -324,6 +364,10 @@ app.patch('/api/v1/runs/:id', (req, res) => {
   if (typeof body.kept === 'boolean') run.kept = body.kept;
   if (typeof body.archived === 'boolean') run.archived = body.archived;
   if (typeof body.rating === 'number') run.rating = Math.max(1, Math.min(5, Math.round(body.rating)));
+  if (body.priority === 'High' || body.priority === 'Medium' || body.priority === 'Low') {
+    setRunPriority(run.id, body.priority as TaskPriority);
+    run.priority = body.priority as TaskPriority;
+  }
   if (body.projectId !== undefined) run.projectId = body.projectId || null;
   if (body.trash === true) run.deletedAt = new Date().toISOString();
   if (body.restore === true) run.deletedAt = null;
@@ -1188,11 +1232,65 @@ function mapRunToTaskStatus(status: string): OrchestrationTaskStatus {
   return 'Queued';
 }
 
+function computeThroughput24h(allRuns: ReturnType<typeof store.listRuns>): ThroughputSummary {
+  const now = new Date();
+  const currentHourEnd = new Date(now);
+  currentHourEnd.setMinutes(0, 0, 0);
+  const startMs = currentHourEnd.getTime() - 23 * 3_600_000;
+
+  const buckets: ThroughputBucket[] = [];
+  for (let i = 0; i < 24; i++) {
+    const bDate = new Date(startMs + i * 3_600_000);
+    const label = `${String(bDate.getHours()).padStart(2, '0')}:00`;
+    buckets.push({
+      bucketStart: bDate.toISOString(),
+      label,
+      completed: 0,
+      failed: 0,
+    });
+  }
+
+  let totalCompleted = 0;
+  let totalFailed = 0;
+
+  for (const run of allRuns) {
+    const isCompleted = run.status === 'completed';
+    const isFailed = run.status === 'failed' || run.status === 'stopped';
+    if (!isCompleted && !isFailed) continue;
+
+    const ts = Date.parse(run.completedAt ?? run.updatedAt);
+    if (!Number.isFinite(ts)) continue;
+    const hourOffset = Math.floor((ts - startMs) / 3_600_000);
+    if (hourOffset < 0 || hourOffset >= 24) continue;
+
+    if (isCompleted) {
+      buckets[hourOffset].completed += 1;
+      totalCompleted += 1;
+    } else {
+      buckets[hourOffset].failed += 1;
+      totalFailed += 1;
+    }
+  }
+
+  const totalTerminal = totalCompleted + totalFailed;
+  const successRatePct =
+    totalTerminal > 0 ? Math.round((totalCompleted / totalTerminal) * 100) : null;
+
+  return {
+    buckets,
+    totalCompleted,
+    totalFailed,
+    successRatePct,
+  };
+}
+
 app.get('/api/v1/machines', (_req, res) => {
   const mem = process.memoryUsage();
   const queue = getLiveQueue();
   const seats = store.listSeats();
-  const runs = store.listRuns({ includeArchived: true }).slice(0, 30);
+  const allRuns = store.listRuns({ includeArchived: true });
+  const runs = allRuns.slice(0, 30);
+  const throughput24h = computeThroughput24h(allRuns);
 
   const orchestrationTasks: OrchestrationTask[] = runs.map((run) => {
     const queueEntry = queue.find((q) => q.runId === run.id) ?? null;
@@ -1214,6 +1312,9 @@ app.get('/api/v1/machines', (_req, res) => {
       .map((sid) => seats.find((s) => s.id === sid)?.name ?? sid)
       .join(', ');
 
+    const priorityLevel = normalizeTaskPriority(run.priority ?? queueEntry?.priorityLevel);
+    const basePriorityScore = priorityLevelToScore(priorityLevel);
+
     return {
       id: `task-${run.id}`,
       runId: run.id,
@@ -1228,29 +1329,42 @@ app.get('/api/v1/machines', (_req, res) => {
       progressPct,
       status: mapRunToTaskStatus(run.status),
       rawRunStatus: run.status,
-      priority: queueEntry?.priority ?? (run.status === 'running' || run.status === 'needs_you' ? 2 : 1),
+      priority: Math.max(basePriorityScore, queueEntry?.priority ?? basePriorityScore),
+      priorityLevel,
       updatedAt: run.updatedAt,
     };
   });
 
-  // Sort active/processing & queued tasks above completed/failed
+  // Sort active/pending tasks above terminal tasks, ordered by Priority (High -> Medium -> Low)
+  const isActiveTask = (status: OrchestrationTaskStatus) =>
+    status === 'Processing' || status === 'Queued';
+  const priorityRank: Record<TaskPriority, number> = {
+    High: 0,
+    Medium: 1,
+    Low: 2,
+  };
   const statusRank: Record<OrchestrationTaskStatus, number> = {
     Processing: 0,
     Queued: 1,
     Failed: 2,
     Completed: 3,
   };
-  orchestrationTasks.sort(
-    (a, b) =>
-      statusRank[a.status] - statusRank[b.status] ||
-      b.priority - a.priority ||
-      b.updatedAt.localeCompare(a.updatedAt)
-  );
+  orchestrationTasks.sort((a, b) => {
+    const activeDiff = (isActiveTask(a.status) ? 0 : 1) - (isActiveTask(b.status) ? 0 : 1);
+    if (activeDiff !== 0) return activeDiff;
+    const prioDiff = priorityRank[a.priorityLevel] - priorityRank[b.priorityLevel];
+    if (prioDiff !== 0) return prioDiff;
+    if (b.priority !== a.priority) return b.priority - a.priority;
+    const statusDiff = statusRank[a.status] - statusRank[b.status];
+    if (statusDiff !== 0) return statusDiff;
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
 
   res.json({
     lanes: store.listMachineLanes(),
     queue,
     orchestrationTasks,
+    throughput24h,
     serverMetrics: {
       rssMb: Math.round(mem.rss / (1024 * 1024)),
       heapUsedMb: Math.round(mem.heapUsed / (1024 * 1024)),

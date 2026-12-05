@@ -193,6 +193,8 @@ export interface HumanGate {
   options?: Array<{ id: string; label: string }>;
 }
 
+export type TaskPriority = 'High' | 'Medium' | 'Low';
+
 export interface RunRecord {
   id: string;
   title: string;
@@ -207,6 +209,7 @@ export interface RunRecord {
   seatIds: string[];
   promptOverrides: Record<string, string>;
   status: RunStatus;
+  priority?: TaskPriority;
   currentStepIndex: number;
   currentRound: number;
   steps: StepExecution[];
@@ -447,6 +450,7 @@ export interface QueueItem {
   seatName: string;
   stepTitle: string;
   priority: number;
+  priorityLevel?: TaskPriority;
   status: 'queued' | 'running' | 'paused';
   enqueuedAt: string;
 }
@@ -468,7 +472,29 @@ export interface OrchestrationTask {
   status: OrchestrationTaskStatus;
   rawRunStatus: RunStatus;
   priority: number;
+  priorityLevel: TaskPriority;
   updatedAt: string;
+}
+
+export interface ThroughputBucket {
+  bucketStart: string;
+  label: string;
+  completed: number;
+  failed: number;
+}
+
+export interface ThroughputSummary {
+  buckets: ThroughputBucket[];
+  totalCompleted: number;
+  totalFailed: number;
+  successRatePct: number | null;
+}
+
+export interface BulkOperationResult {
+  action: 'pause' | 'resume' | 'cancel';
+  updatedIds: string[];
+  skippedIds: string[];
+  undoToken: string | null;
 }
 
 export interface NeedsYouItem {
