@@ -1,0 +1,86 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    --font-body: "DM Sans", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+    --nx-bg: #f8fafc;
+    --nx-surface: #ffffff;
+    --nx-surface-alt: #f1f5f9;
+    --nx-border: #e2e8f0;
+    --nx-text: #0f172a;
+    --nx-muted: #64748b;
+    --nx-accent: #0284c7;
+  }
+
+  .dark {
+    --nx-bg: #0b1120;
+    --nx-surface: #111827;
+    --nx-surface-alt: #172033;
+    --nx-border: rgba(148, 163, 184, 0.16);
+    --nx-text: #f1f5f9;
+    --nx-muted: #94a3b8;
+    --nx-accent: #0ea5e9;
+  }
+
+  html,
+  body {
+    font-family: var(--font-body);
+    background-color: var(--nx-bg);
+    color: var(--nx-text);
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.dark body,
+.dark {
+  letter-spacing: 0.005em;
+}
+
+/* Subtle, restrained scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.48);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

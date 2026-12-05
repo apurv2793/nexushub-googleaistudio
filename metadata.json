@@ -1,0 +1,6 @@
+{
+  "name": "NexusHub Studio",
+  "description": "Standalone multi-AI orchestration workbench with visual Blocks Engine, Standoff to Treaty protocol, Recipe Studio, Projects, Memory Vault, Products API Gateway, Model Exams, Toolbelt Scouts, and Queue Monitor.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
